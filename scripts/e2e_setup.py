@@ -18,6 +18,11 @@ STAMP = os.environ.get("SIFENDE_E2E_STAMP", "12345678")
 FIRST_NUMBER = int(os.environ.get("SIFENDE_E2E_FIRST_NUMBER", "1"))
 COMPANY_NAME = "Empresa E2E"
 
+if not API_KEY.startswith("sk_sandbox_"):
+    raise ValueError("E2E requiere una clave sk_sandbox_")
+if not RUC.isdigit() or not STAMP.isdigit() or not 1 <= FIRST_NUMBER <= 9999999:
+    raise ValueError("RUC, timbrado o primer número inválido")
+
 py = env.ref("base.py")
 pyg = env.ref("base.PYG")
 pyg.active = True
@@ -97,6 +102,12 @@ for key, xmlid, name, code in (
             "l10n_py_point": "001",
         }
     )
+    if (
+        journal.l10n_py_authorization_id != auth
+        or not auth.date_from <= today <= auth.date_to
+        or auth.invoice_number_from != FIRST_NUMBER
+    ):
+        raise AssertionError(f"Revise el timbrado vigente y primer número de {code}")
     journals[key] = journal
 
 # === Partners ===
@@ -176,6 +187,25 @@ if connector:
     connector.write(vals)
 else:
     connector = env["l10n_py.edi.connector"].create(vals)
+
+if company.chart_template != "py" or company.currency_id != pyg:
+    raise AssertionError("Falta el plan contable paraguayo o la moneda PYG")
+if not (
+    state
+    and city
+    and all(taxes.values())
+    and all(partners.values())
+    and all(products.values())
+):
+    raise AssertionError("Faltan datos de prueba para emitir")
+taxpayer = connector._sifende_taxpayer()
+if taxpayer.get("ambiente") != "SANDBOX" or taxpayer.get("ruc") != RUC:
+    raise AssertionError("La clave no corresponde al RUC en SANDBOX")
+if not (taxpayer.get("estadoConfiguracion") or {}).get("listoParaEmitir"):
+    raise AssertionError("El emisor de SANDBOX no está listo para emitir")
+warnings = connector._sifende_config_warnings(taxpayer)
+if warnings:
+    raise AssertionError(" ".join(warnings))
 
 env.cr.commit()
 print(

@@ -9,11 +9,13 @@ from ..services.client import (
     RETRY_BACKOFF,
     SEND_CONFIRMED,
     SEND_DEFINITIVE,
+    SEND_TERMINAL,
     SEND_UNCERTAIN,
     SifendeClient,
     SifendeTransportError,
     insecure_url_message,
     is_secure_url,
+    is_terminal,
     is_uncertain,
     mask_key,
 )
@@ -320,15 +322,24 @@ class EDIConnector(models.Model):
                 },
             }
         failure = self._sifende_send_failure(response)
-        if failure.get("transient"):
-            # resultado incierto: el reintento reenvía esta misma solicitud
+        if (
+            failure.get("transient")
+            or failure.get("terminal")
+            or failure.get("existing_cdc")
+        ):
             failure["request"] = payload
         return failure
 
     def _sifende_send_failure(self, response):
         slug = response.slug
         failure = {"success": False, "edi_status": "error", "transient": False}
-        if slug in ("document-number-in-use", "document-number-voided"):
+        if is_terminal(response):
+            failure["terminal"] = True
+            failure["error"] = response.failure_message(self.env)
+            failure["existing_cdc"] = response.body.get("cdc") or response.body.get(
+                "cdcExistente"
+            )
+        elif slug in ("document-number-in-use", "document-number-voided"):
             body = response.body if isinstance(response.body, dict) else {}
             failure["number_conflict"] = True
             failure["existing_cdc"] = body.get("cdc") or body.get("cdcExistente")
@@ -555,6 +566,11 @@ class EDIConnector(models.Model):
     def _sifende_event_result(self, response):
         """The outcome of an event and the dict that the OCA caller receives."""
         body = response.body if isinstance(response.body, dict) else {}
+        if is_terminal(response):
+            return SEND_TERMINAL, {
+                "success": False,
+                "error": event_key.terminal_message(self.env),
+            }
         if not response.ok:
             outcome = (
                 SEND_UNCERTAIN
@@ -586,7 +602,7 @@ class EDIConnector(models.Model):
             ),
         }
 
-    def _sifende_test_connection(self):
+    def _sifende_taxpayer(self):
         self.ensure_one()
         try:
             response = self._sifende_client().request(
@@ -598,7 +614,10 @@ class EDIConnector(models.Model):
             ) from e
         if not (response.ok and isinstance(response.body, dict)):
             raise UserError(response.failure_message(self.env))
-        taxpayer = response.body
+        return response.body
+
+    def _sifende_test_connection(self):
+        taxpayer = self._sifende_taxpayer()
         environment = taxpayer.get("ambiente")
         self.sudo().sifende_ambiente = environment
         expected = ("PROD",) if self.environment == "prod" else ("DEV", "SANDBOX")

@@ -155,7 +155,12 @@ Usage
     factura la reenvía igual. Si el reintento falla antes de llegar a
     Sifende (sin permisos, API key vacía, ambiente que no coincide), el
     intento sigue abierto: corregí la configuración y **Reintentar**
-    vuelve a usar la misma clave y la misma solicitud. Si el *Error* es
+    vuelve a usar la misma clave y la misma solicitud.
+    Si la clave venció o el resultado es indeterminado, Odoo consulta
+    el CDC del intento original. Solo lo vincula si Sifende confirma
+    el documento y el ambiente. Mientras no lo confirme,
+    **Reintentar** solo consulta: verificá la emisión en el panel de
+    Sifende. Si el *Error* es
     un fallo definitivo del envío a SIFEN, el documento ya tiene CDC y
     número tomados: **Reintentar** no lo reemite y muestra el
     procedimiento. Reintentá el lote desde el panel de Sifende o
@@ -178,7 +183,11 @@ Usage
 6.  Si SIFEN rechaza un documento ya enviado (*Rechazado* con el CDC
     cargado), Sifende no permite reenviar ese número ni con los mismos
     datos, y **Reintentar** muestra el procedimiento en lugar de enviar.
-    Con el rol *Contabilidad > Administrador*, abrí *Facturación
+    Si el número ya está inutilizado, no repitas el evento. Si está
+    programado, en proceso o sin confirmar, esperá la actualización
+    del cron. Si la inutilización fue rechazada, revisá el motivo en
+    Sifende. Solo si no hay evento, con el rol
+    *Contabilidad > Administrador*, abrí *Facturación
     Electrónica > Inutilización de números* (dentro de la aplicación de
     Facturación o Contabilidad), creá la inutilización con el timbrado y
     el número del documento rechazado, y pulsá **Enviar al SIFEN**.
@@ -203,6 +212,9 @@ Usage
     aparece el motivo original, que no se puede cambiar: se reenvía tal
     cual con la misma clave. En SANDBOX Sifende no admite cancelaciones:
     el botón no aparece y Odoo avisa si se intenta por otra vía.
+    Si la clave de una cancelación o inutilización venció o el
+    resultado es indeterminado, Odoo bloquea el reenvío. Verificá el
+    evento en Sifende antes de volver a operar.
 
 8.  Con el documento *Aceptado*, **Imprimir** (el botón y los reportes
     del menú) entrega el KuDE que genera Sifende, con el CDC y el QR, en
@@ -222,13 +234,18 @@ Usage
     el motivo en el chatter. Las facturas de proveedor y las de otros
     proveedores de EDI conservan el comportamiento estándar de Odoo.
 
-9.  En guaraníes, Sifende redondea el total hacia abajo a múltiplos de
-    50 y exige que los pagos y las cuotas lo cubran (también el pago de
-    una autofactura): el conector reparte los montos de Odoo en
-    proporción y la última cuota absorbe el resto.
+9.  Los pagos, las cuotas y el XML respetan el total de Odoo. En PYG,
+    Gs. 107.437 se emiten por Gs. 107.437. Si configuraste un ajuste
+    de efectivo hacia abajo a múltiplos de 50, se declaran Gs. 37 de
+    ajuste y se cobran Gs. 107.400. Los ajustes incompatibles con
+    Sifende bloquean el envío. El ajuste en guaraníes no se aplica a
+    otras monedas.
 
-10. Si Sifende responde que el número ya está en uso, el documento queda
-    en *Error*. Subí *Número Desde* del timbrado al siguiente número
+10. Si el número ya está en uso, Odoo intenta recuperar el CDC del
+    mismo documento. Para un conflicto anterior, pulsá **Reintentar**
+    si está disponible. Si el número corresponde a otro documento,
+    subí
+    *Número Desde* del timbrado al siguiente número
     libre del punto (panel de Sifende > Numeración) y pulsá
     **Renumerar**: el documento toma el siguiente número libre, nunca
     uno que Sifende ya informó, y se envía de nuevo con **Enviar a

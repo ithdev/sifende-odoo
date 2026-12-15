@@ -42,5 +42,10 @@ class DocumentState:
         return cls(cdc, body["estado"], body.get("mensajeRechazo"), dict(body))
 
     @property
+    def inutilizacion(self):
+        info = self.raw.get("inutilizacionNumero")
+        return info.get("estado") if isinstance(info, dict) else None
+
+    @property
     def approved(self):
         return self.estado in APPROVED_STATES

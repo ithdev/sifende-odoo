@@ -503,7 +503,12 @@ completos: solo la ve el administrador del sistema, aunque quien
 factura la reenvía igual. Si el reintento falla antes de llegar a
 Sifende (sin permisos, API key vacía, ambiente que no coincide), el
 intento sigue abierto: corregí la configuración y <strong>Reintentar</strong>
-vuelve a usar la misma clave y la misma solicitud. Si el <em>Error</em> es
+vuelve a usar la misma clave y la misma solicitud.
+Si la clave venció o el resultado es indeterminado, Odoo consulta
+el CDC del intento original. Solo lo vincula si Sifende confirma
+el documento y el ambiente. Mientras no lo confirme,
+<strong>Reintentar</strong> solo consulta: verificá la emisión en
+el panel de Sifende. Si el <em>Error</em> es
 un fallo definitivo del envío a SIFEN, el documento ya tiene CDC y
 número tomados: <strong>Reintentar</strong> no lo reemite y muestra el
 procedimiento. Reintentá el lote desde el panel de Sifende o
@@ -523,7 +528,11 @@ tarjeta</em> es obligatoria (<em>Otra</em> si no figura en la lista).</li>
 <li>Si SIFEN rechaza un documento ya enviado (<em>Rechazado</em> con el CDC
 cargado), Sifende no permite reenviar ese número ni con los mismos
 datos, y <strong>Reintentar</strong> muestra el procedimiento en lugar de enviar.
-Con el rol <em>Contabilidad &gt; Administrador</em>, abrí <em>Facturación
+Si el número ya está inutilizado, no repitas el evento. Si está
+programado, en proceso o sin confirmar, esperá la actualización
+del cron. Si la inutilización fue rechazada, revisá el motivo en
+Sifende. Solo si no hay evento, con el rol
+<em>Contabilidad &gt; Administrador</em>, abrí <em>Facturación
 Electrónica &gt; Inutilización de números</em> (dentro de la aplicación de
 Facturación o Contabilidad), creá la inutilización con el timbrado y
 el número del documento rechazado, y pulsá <strong>Enviar al SIFEN</strong>.
@@ -546,7 +555,10 @@ plazo que valida Odoo (48 horas las facturas y autofacturas, 7 días
 las notas). Si Sifende no respondió, al volver a abrir el asistente
 aparece el motivo original, que no se puede cambiar: se reenvía tal
 cual con la misma clave. En SANDBOX Sifende no admite cancelaciones:
-el botón no aparece y Odoo avisa si se intenta por otra vía.</li>
+el botón no aparece y Odoo avisa si se intenta por otra vía.
+Si la clave de una cancelación o inutilización venció o el
+resultado es indeterminado, Odoo bloquea el reenvío. Verificá el
+evento en Sifende antes de volver a operar.</li>
 <li>Con el documento <em>Aceptado</em>, <strong>Imprimir</strong> (el botón y los reportes
 del menú) entrega el KuDE que genera Sifende, con el CDC y el QR, en
 lugar del PDF estándar de Odoo. <strong>Enviar</strong> manda por correo el KuDE,
@@ -564,12 +576,17 @@ para archivo. El envío automático o por lotes tampoco manda una
 proforma de un documento que no está <em>Aceptado</em>: queda sin enviar y
 el motivo en el chatter. Las facturas de proveedor y las de otros
 proveedores de EDI conservan el comportamiento estándar de Odoo.</li>
-<li>En guaraníes, Sifende redondea el total hacia abajo a múltiplos de
-50 y exige que los pagos y las cuotas lo cubran (también el pago de
-una autofactura): el conector reparte los montos de Odoo en
-proporción y la última cuota absorbe el resto.</li>
-<li>Si Sifende responde que el número ya está en uso, el documento queda
-en <em>Error</em>. Subí <em>Número Desde</em> del timbrado al siguiente número
+<li>Los pagos, las cuotas y el XML respetan el total de Odoo. En PYG,
+Gs. 107.437 se emiten por Gs. 107.437. Si configuraste un ajuste
+de efectivo hacia abajo a múltiplos de 50, se declaran Gs. 37 de
+ajuste y se cobran Gs. 107.400. Los ajustes incompatibles con
+Sifende bloquean el envío. El ajuste en guaraníes no se aplica a
+otras monedas.</li>
+<li>Si el número ya está en uso, Odoo intenta recuperar el CDC del
+mismo documento. Para un conflicto anterior, pulsá
+<strong>Reintentar</strong> si está disponible. Si el número
+corresponde a otro documento, subí
+<em>Número Desde</em> del timbrado al siguiente número
 libre del punto (panel de Sifende &gt; Numeración) y pulsá
 <strong>Renumerar</strong>: el documento toma el siguiente número libre, nunca
 uno que Sifende ya informó, y se envía de nuevo con <strong>Enviar a

@@ -91,14 +91,17 @@ Con una API key SANDBOX de Sifende (desde el panel: **API keys**) de un contribu
 establecimiento 001 y punto de expedición 001 cargados:
 
 ```bash
-export SIFENDE_E2E_API_KEY=sk_...      # clave SANDBOX
+export SIFENDE_E2E_API_KEY=sk_sandbox_...      # clave SANDBOX
 export SIFENDE_E2E_RUC=80012345        # RUC del contribuyente, sin DV
 make e2e-reset e2e-setup e2e-cases     # base nueva, empresa, timbrado, conector, casos
 make e2e-run                           # Odoo sobre la base de prueba (admin / admin)
 ```
 
 El conector apunta a `https://api.sifende.com.py` (`SIFENDE_E2E_BASE_URL` lo cambia). Los casos
-imprimen su evidencia como `E2E[...]`. Los números parten de 1: si ya hay documentos SANDBOX en
+validan resultados y archivos; un error detiene el script con código distinto de cero.
+La corrida completa termina con `E2E[OK]` y los nueve casos. El caso 9 comprueba el saldo y
+el XML de Gs. 107.437 antes de que el caso 8 consuma un número fuera de Odoo.
+Los números parten de 1: si ya hay documentos SANDBOX en
 ese punto, fijá `SIFENDE_E2E_FIRST_NUMBER` antes de `make e2e-setup`. SANDBOX siempre aprueba y no
 admite cancelación ni inutilización: esos caminos los cubren los tests del módulo.
 
