@@ -320,6 +320,21 @@ class TestEventAttempt(SifendeCommon):
 
     # === El vocabulario común ===
 
+    def test_clave_terminal_bloquea_el_reenvio_de_ambos_eventos(self):
+        for target, url in (("cancel", CANCEL_URL), ("void", INUTILIZE_URL)):
+            for slug in ("idempotency-key-expired", "idempotency-outcome-unknown"):
+                with self.subTest(target=target, slug=slug):
+                    record = self.make_event(target)
+                    self.fake.add("POST", url, problem(slug, 409))
+                    before = len(self.posts(target))
+                    self.assertTrue(self.step(target, record))
+                    self.assertTrue(record.l10n_py_sifende_event_terminal)
+                    key = record.l10n_py_sifende_event_key
+                    self.assertTrue(key)
+                    self.assertTrue(self.step(target, record))
+                    self.assertEqual(record.l10n_py_sifende_event_key, key)
+                    self.assertEqual(len(self.posts(target)), before + 1)
+
     def test_is_uncertain_distingue_el_409_de_un_evento_del_de_un_documento(self):
         slug = "https://sifende.com.py/docs/solucion-problemas/"
         cases = (
@@ -333,6 +348,8 @@ class TestEventAttempt(SifendeCommon):
             (422, "idempotency-upstream-unknown", True, True),
             (429, None, True, True),
             (500, None, True, True),
+            (409, "idempotency-key-expired", False, False),
+            (409, "idempotency-outcome-unknown", False, False),
             (503, "internal-error", True, True),
             (504, None, True, True),
         )

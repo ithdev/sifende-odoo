@@ -27,7 +27,15 @@ CONFLICT_STATUS = 409
 SEND_CONFIRMED = "confirmed"  # Sifende registered it
 SEND_UNCERTAIN = "uncertain"  # it may have arrived: the next send repeats it
 SEND_DEFINITIVE = "definitive"  # Sifende refused it: the next send starts over
+SEND_TERMINAL = "terminal"  # reconcile without another POST
 SEND_NOT_SENT = "not_sent"  # it failed before the POST: nothing arrived
+
+
+def is_terminal(response):
+    return response.status_code == CONFLICT_STATUS and response.slug in (
+        "idempotency-key-expired",
+        "idempotency-outcome-unknown",
+    )
 
 
 def is_uncertain(response, *, event=False):
@@ -40,7 +48,11 @@ def is_uncertain(response, *, event=False):
     return (
         response.status_code in TRANSIENT_STATUS
         or response.slug in TRANSIENT_SLUGS
-        or (event and response.status_code == CONFLICT_STATUS)
+        or (
+            event
+            and response.status_code == CONFLICT_STATUS
+            and not is_terminal(response)
+        )
     )
 
 

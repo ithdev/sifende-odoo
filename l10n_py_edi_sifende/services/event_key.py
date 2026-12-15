@@ -4,12 +4,21 @@ import uuid
 from psycopg2.errors import SerializationFailure
 
 from odoo import SUPERUSER_ID, api
+from odoo.exceptions import UserError
 from odoo.tools import SQL
 
-from .client import SEND_CONFIRMED, SEND_DEFINITIVE
+from .client import SEND_CONFIRMED, SEND_DEFINITIVE, SEND_TERMINAL
 
 FIELDS = ("l10n_py_sifende_event_key", "l10n_py_sifende_event_request")
 RESERVE_ATTEMPTS = 3
+
+
+def terminal_message(env):
+    return env._(
+        "Sifende no puede confirmar el resultado del evento con esta clave. "
+        "Verifique el evento en Sifende antes de volver a operar. "
+        "No se reenviará automáticamente."
+    )
 
 
 def get_or_create(record, build_request):
@@ -22,6 +31,8 @@ def get_or_create(record, build_request):
     if not record:
         return str(uuid.uuid4()), build_request()
     record = record.sudo()
+    if record.l10n_py_sifende_event_terminal:
+        raise UserError(terminal_message(record.env))
     key, stored = record.l10n_py_sifende_event_key, record.l10n_py_sifende_event_request
     if key and stored:
         return key, json.loads(stored)
@@ -40,6 +51,8 @@ def settle(record, outcome):
     """
     if outcome == SEND_CONFIRMED:
         forget(record, committed=False)
+    elif outcome == SEND_TERMINAL and record:
+        _write(record, {"l10n_py_sifende_event_terminal": True}, committed=True)
     elif outcome == SEND_DEFINITIVE:
         forget(record, committed=True)
 
@@ -48,7 +61,9 @@ def forget(record, committed):
     # sin mirar la clave antes: la transacción que llama puede tener una lectura
     # anterior a la reserva, que se confirmó en otro cursor
     if record:
-        _write(record, dict.fromkeys(FIELDS, False), committed)
+        values = dict.fromkeys(FIELDS, False)
+        values["l10n_py_sifende_event_terminal"] = False
+        _write(record, values, committed)
 
 
 def pending_request(record):
