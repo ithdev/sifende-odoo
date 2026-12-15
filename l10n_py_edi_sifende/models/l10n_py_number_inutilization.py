@@ -7,6 +7,7 @@ REQUEST_FIELDS = ("authorization_id", "number_from", "number_to", "motive")
 class NumberInutilization(models.Model):
     _inherit = "l10n_py.number.inutilization"
 
+    l10n_py_sifende_event_terminal = fields.Boolean(copy=False, readonly=True)
     l10n_py_sifende_event_key = fields.Char(copy=False, readonly=True)
     # solicitud (JSON) ligada a la clave del evento: ver services/event_key.py
     l10n_py_sifende_event_request = fields.Text(copy=False, readonly=True)

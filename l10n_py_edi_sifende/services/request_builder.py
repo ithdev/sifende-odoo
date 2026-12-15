@@ -70,7 +70,26 @@ class SifendeRequestBuilder:
             request.update(self._autofactura(data, extra))
         else:
             request.update(self._comercial(data, extra, code))
+        if code != 7:
+            request["redondeo"] = self._rounding(extra, data["moneda"])
         return _prune(request)
+
+    def _rounding(self, extra, currency):
+        # Omitir el campo en PYG activa el redondeo automático anterior de Sifende.
+        total = extra.get("montoTotal")
+        operation = extra.get("totalOperacion", total)
+        if total is None or operation == total:
+            return 0 if currency == PYG else None
+        if currency == PYG:
+            adjustment = Decimal(str(operation)) - Decimal(str(total))
+            if adjustment == Decimal(str(operation)) % PYG_ROUNDING_STEP:
+                return int(adjustment)
+        raise UserError(
+            self.env._(
+                "El redondeo de efectivo no coincide con el total fiscal. "
+                "Quite el ajuste o redondee hacia abajo a múltiplos de 50 en PYG."
+            )
+        )
 
     def _name(self, category, code, fallback=None):
         name = self._enum_name(category, int(code))
@@ -261,7 +280,7 @@ class SifendeRequestBuilder:
             entregas = condition.get("entregas") or []
             amounts = self._distribute(
                 [entrega["monto"] for entrega in entregas],
-                self._fiscal_total(extra, currency, decimals),
+                self._payment_total(extra, decimals),
                 decimals,
             )
             return {
@@ -273,7 +292,7 @@ class SifendeRequestBuilder:
             }
         return {
             "condicionOperacion": self._name("condicionOperacion", 2),
-            "credito": self._credito(condition["credito"], extra, decimals, currency),
+            "credito": self._credito(condition["credito"], extra, decimals),
         }
 
     def _pago(self, entrega, data, amount):
@@ -306,7 +325,7 @@ class SifendeRequestBuilder:
                 pago["tarjeta"]["descripcionTipoTarjeta"] = "Otro"
         return pago
 
-    def _credito(self, credit, extra, decimals, currency=PYG):
+    def _credito(self, credit, extra, decimals):
         installments = credit.get("infoCuotas") or []
         if len(installments) < 2:
             return {
@@ -314,10 +333,7 @@ class SifendeRequestBuilder:
                 "plazoCredito": credit.get("plazo"),
             }
         amounts = self._installment_amounts(
-            installments,
-            extra.get("montoTotal"),
-            decimals,
-            self._fiscal_total(extra, currency, decimals),
+            installments, self._payment_total(extra, decimals), decimals
         )
         return {
             "condicionCredito": self._name("condicionCredito", 2),
@@ -329,13 +345,11 @@ class SifendeRequestBuilder:
         }
 
     @staticmethod
-    def _fiscal_total(extra, currency, decimals):
-        """Total que Sifende exige cubrir: en PYG baja a múltiplos de 50."""
-        total = extra.get("totalOperacion", extra.get("montoTotal"))
-        if total is None:
-            return None
-        total = Decimal(str(total)).quantize(Decimal(10) ** -decimals, ROUND_HALF_UP)
-        return total - total % PYG_ROUNDING_STEP if currency == PYG else total
+    def _payment_total(extra, decimals):
+        total = extra.get("montoTotal", extra.get("totalOperacion"))
+        if total is not None:
+            return Decimal(str(total)).quantize(Decimal(10) ** -decimals, ROUND_HALF_UP)
+        return None
 
     @staticmethod
     def _distribute(amounts, target, decimals):
@@ -351,21 +365,21 @@ class SifendeRequestBuilder:
         shares[-1] = target - sum(shares[:-1])
         return [_money(share, decimals) for share in shares]
 
-    def _installment_amounts(self, installments, total, decimals, fiscal_total=None):
+    def _installment_amounts(self, installments, total, decimals):
         unit = Decimal(10) ** -decimals
         amounts = [
             Decimal(str(quota["monto"])).quantize(unit, ROUND_HALF_UP)
             for quota in installments
         ]
         if total is not None:
-            residue = Decimal(str(total)).quantize(unit, ROUND_HALF_UP) - sum(amounts)
+            residue = total - sum(amounts)
             # solo el redondeo va a la última; una diferencia mayor es un dato roto
             if abs(residue) > unit * len(amounts):
                 raise UserError(
                     self.env._("Las cuotas del plazo de pago no suman el total.")
                 )
             amounts[-1] += residue
-        return self._distribute(amounts, fiscal_total, decimals)
+        return [_money(amount, decimals) for amount in amounts]
 
     def _associated(self, documents):
         result = []
@@ -538,7 +552,7 @@ class SifendeRequestBuilder:
         payment_type = int(payment["tipo"])
         amount = self._distribute(
             [payment["monto"]],
-            self._fiscal_total(extra, currency, decimals),
+            self._payment_total(extra, decimals),
             decimals,
         )[0]
         condition_payment = {

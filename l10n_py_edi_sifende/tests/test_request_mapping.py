@@ -253,6 +253,12 @@ class TestRequestMapping(SifendeCommon):
         self.assertEqual(move.l10n_py_sifende_motivo_emision, "8")
         self.assertEqual(self.sent_payload(move), self.expected("nd"))
 
+    def test_notas_no_redondean_un_importe_exacto(self):
+        for kind in ("nc", "nd"):
+            move = self.make_move(kind, lines=[self.line(price=107437.0)])
+            self.associate(move)
+            self.assertEqual(self.sent_payload(move)["redondeo"], 0)
+
     def test_nota_de_remision(self):
         self.assertEqual(self.sent_payload(self.make_nre()), self.expected("nre"))
 
@@ -298,12 +304,12 @@ class TestRequestMapping(SifendeCommon):
             **extra,
         }
 
-    def test_la_autofactura_paga_el_total_redondeado_a_50(self):
+    def test_la_autofactura_paga_el_total_contable(self):
         move = self.make_move("af", **self.afe_vals())
         self.assertEqual(move.amount_total, 55125)
         payload = self.sent_payload(move)
         self.assertEqual(payload["items"][0]["precioUnitario"], 55125)
-        self.assertEqual(payload["condicionPago"]["montoPago"], 55100)
+        self.assertEqual(payload["condicionPago"]["montoPago"], 55125)
 
     def test_la_autofactura_con_cheque_informa_numero_y_banco(self):
         move = self.make_move(
@@ -378,7 +384,8 @@ class TestRequestMapping(SifendeCommon):
         self.assertNotIn("descuentoParticularPorcentaje", item)
         net = (Decimal(101) - Decimal(str(item["descuentoParticular"]))) * 100
         self.assertEqual(net, 9595)
-        self.assertEqual(payload["pagos"][0]["montoPago"], 9550)
+        self.assertEqual(payload["redondeo"], 0)
+        self.assertEqual(payload["pagos"][0]["montoPago"], move.amount_residual)
 
     def test_el_descuento_sin_fraccion_sigue_yendo_como_porcentaje(self):
         move = self.make_move(
