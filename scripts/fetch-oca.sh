@@ -3,7 +3,7 @@
 set -euo pipefail
 
 OCA_REPO="${OCA_REPO:-https://github.com/OCA/l10n-paraguay.git}"
-OCA_COMMIT="${OCA_COMMIT:-c51fe3d}"
+OCA_COMMIT="${OCA_COMMIT:-4b6b3a1}"
 TARGET="$(cd "$(dirname "$0")/.." && pwd)/vendor/l10n-paraguay"
 
 if [ ! -d "$TARGET/.git" ]; then

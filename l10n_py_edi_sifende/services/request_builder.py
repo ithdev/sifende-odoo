@@ -232,9 +232,14 @@ class SifendeRequestBuilder:
             receptor["digitoVerificador"] = customer["dvReceptor"]
         else:
             oca_type = int(customer.get("documentoTipo") or 1)
-            receptor["tipoDocumento"] = self._name(
-                "tipoDocumentoReceptor", OCA_DOC_TYPE_TO_SIFEN.get(oca_type, oca_type)
+            # l10n_py_edi_base >= #109 ya envía iTipIDRec de SIFEN junto con
+            # documentoTipoDescripcion; versiones previas enviaban la clave de OCA.
+            sifen_type = (
+                oca_type
+                if customer.get("documentoTipoDescripcion")
+                else OCA_DOC_TYPE_TO_SIFEN.get(oca_type, oca_type)
             )
+            receptor["tipoDocumento"] = self._name("tipoDocumentoReceptor", sifen_type)
             receptor["numeroDocumento"] = customer.get("documentoNumero")
         fantasy = customer.get("nombreFantasia")
         if fantasy and fantasy != customer["razonSocial"] and len(fantasy) >= 4:

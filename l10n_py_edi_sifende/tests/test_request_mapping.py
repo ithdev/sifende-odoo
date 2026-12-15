@@ -93,12 +93,16 @@ class TestRequestMapping(SifendeCommon):
         self.partner.street = False
         move = self.make_move("fe")
         data = move._prepare_edi_document_data()
-        self.assertEqual(data["cliente"]["direccion"], "N/A")
         builder = SifendeRequestBuilder(self.env, self.connector._sifende_enum_name)
-        receptor = builder.build(data)["receptor"]
-        for key in ("direccion", "numeroCasa"):
-            self.assertNotIn(key, receptor)
-        self.assertEqual(receptor["ciudad"], "6106")
+        for cliente_direccion in (data["cliente"].get("direccion"), "N/A"):
+            payload_data = {
+                **data,
+                "cliente": {**data["cliente"], "direccion": cliente_direccion},
+            }
+            receptor = builder.build(payload_data)["receptor"]
+            for key in ("direccion", "numeroCasa"):
+                self.assertNotIn(key, receptor)
+            self.assertEqual(receptor["ciudad"], "6106")
 
     def test_receptor_con_ciudad_sifende_elegida_manda_esa(self):
         self.partner.write(
