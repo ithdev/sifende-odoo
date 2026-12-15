@@ -304,6 +304,150 @@ class TestEdiFlow(SifendeCommon):
         self.assertEqual(move.l10n_py_sifende_intento, 0)
         self.assertEqual(len(self.fake.calls_to("POST", "^/documento-electronico$")), 1)
 
+    def test_la_inutilizacion_automatica_se_actualiza_hasta_confirmarse(self):
+        move = self.sent_move()
+        for state, message in (
+            ("PROGRAMADA", "programada"),
+            ("EN_PROCESO", "en proceso"),
+            ("SIN_CONFIRMAR", "sin confirmar"),
+            ("RECHAZADA", "rechazó la inutilización"),
+        ):
+            self.route_status(
+                self.status_response("RECHAZADO", inutilizacionNumero={"estado": state})
+            )
+            move.l10n_py_sifende_ultima_consulta = False
+            self.run_cron()
+            self.assertIn(message, move.l10n_py_edi_message)
+            self.assertNotIn("Inutilice el número", move.l10n_py_edi_message)
+        self.route_status(
+            self.status_response(
+                "RECHAZADO", inutilizacionNumero={"estado": "INUTILIZADA"}
+            )
+        )
+        with self.assertRaisesRegex(UserError, "ya está inutilizado"):
+            move.action_retry_edi()
+
+    def test_el_rechazo_con_numero_inutilizado_no_pide_repetir_el_evento(self):
+        move = self.sent_move()
+        self.route_status(
+            self.status_response(
+                "RECHAZADO",
+                mensajeRechazo="1001",
+                inutilizacionNumero={"estado": "INUTILIZADA"},
+            )
+        )
+        self.run_cron()
+        self.assertIn("1001", move.l10n_py_edi_message)
+        self.assertIn("ya está inutilizado", move.l10n_py_edi_message)
+        self.assertNotIn("Inutilice el número", move.l10n_py_edi_message)
+        self.assertFalse(move._sifende_wants_refresh())
+        with self.assertRaisesRegex(UserError, "ya está inutilizado"):
+            move.action_retry_edi()
+        self.assertEqual(len(self.fake.calls_to("POST", "/documento-electronico$")), 1)
+
+    def route_taxpayer(self, **extra):
+        self.fake.add(
+            "GET",
+            "/contribuyente$",
+            FakeResponse(
+                200,
+                {
+                    "ruc": "80009401",
+                    "digitoVerificador": "8",
+                    "ambiente": "DEV",
+                    "tipoContribuyente": "PERSONA_JURIDICA",
+                    **extra,
+                },
+            ),
+        )
+
+    def test_clave_expirada_concilia_el_cdc_del_envio_original(self):
+        cdc = "01800094018001001000000122026102011234567890"
+        move = self.make_move("fe")
+        self.route_emission(requests.Timeout())
+        move.action_send_edi()
+        original = move.l10n_py_sifende_request
+        self.assertTrue(original)
+        self.route_taxpayer()
+        self.route_emission(problem("idempotency-key-expired", 409))
+        self.fake.add("GET", f"/status/{cdc}$", self.status_response("APROBADO", cdc))
+        move.action_retry_edi()
+        self.assertEqual(move.l10n_py_cdc, cdc)
+        self.assertEqual(move.l10n_py_edi_status, "accepted")
+        self.assertTrue(move.l10n_py_sifende_archivos_pendientes)
+        self.assertFalse(move.l10n_py_sifende_request)
+        self.assertFalse(move.l10n_py_sifende_conciliar)
+        self.assertEqual(move.l10n_py_sifende_intento, 0)
+        calls = self.fake.calls_to("POST", "/documento-electronico$")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len({call.headers["Idempotency-Key"] for call in calls}), 1)
+        self.assertEqual(calls[-1].json, calls[0].json)
+
+    def test_resultado_desconocido_solo_consulta_hasta_confirmar_identidad(self):
+        cdc = "01800094018001001000000122026102011234567890"
+        move = self.make_move("fe")
+        self.route_emission(problem("idempotency-outcome-unknown", 409))
+        self.route_taxpayer(ruc="80009999")
+        move.action_send_edi()
+        self.assertTrue(move.l10n_py_sifende_conciliar)
+        self.assertFalse(move.l10n_py_sifende_reintento_misma_clave)
+        self.assertFalse(self.fake.calls_to("GET", "/status/"))
+        self.assertTrue(move.l10n_py_sifende_frozen)
+        self.route_taxpayer()
+        self.fake.add(
+            "GET",
+            f"/status/{cdc}$",
+            FakeResponse(404, {}),
+            self.status_response("APROBADO", CDC),
+            self.status_response("APROBADO", cdc, ambiente="PROD"),
+            self.status_response("APROBADO", cdc, numeroDocumento=2),
+            self.status_response("PENDIENTE", cdc),
+        )
+        for retry in (move.action_retry_edi, move.action_send_edi) * 2:
+            retry()
+            self.assertFalse(move.l10n_py_cdc)
+            self.assertIn("solo consultará", move.l10n_py_edi_message)
+            self.assertTrue(move.l10n_py_sifende_request)
+        move.action_retry_edi()
+        self.assertEqual(move.l10n_py_cdc, cdc)
+        self.assertEqual(move.l10n_py_edi_status, "processing")
+        self.assertEqual(move.l10n_py_sifende_intento, 0)
+        self.assertEqual(len(self.fake.calls_to("POST", "/documento-electronico$")), 1)
+
+    def test_numero_ocupado_con_el_cdc_exacto_se_concilia(self):
+        cdc = "01800094018001001000000122026102011234567890"
+        move = self.make_move("fe")
+        self.route_taxpayer()
+        self.route_emission(problem("document-number-in-use", 409, cdcExistente=cdc))
+        self.fake.add("GET", f"/status/{cdc}$", self.status_response("APROBADO", cdc))
+        move.action_send_edi()
+        self.assertEqual(move.l10n_py_cdc, cdc)
+        self.assertFalse(move.l10n_py_sifende_numero_ocupado)
+        self.assertEqual(move.l10n_py_edi_status, "accepted")
+
+    def test_conflicto_anterior_se_recupera_sin_otro_post(self):
+        cdc = "01800094018001001000000122026102011234567890"
+        move = self.make_move("fe")
+        move.write(
+            {
+                "l10n_py_edi_status": "error",
+                "l10n_py_sifende_numero_ocupado": True,
+                "l10n_py_sifende_cdc_existente": cdc,
+                "l10n_py_sifende_intento": 1,
+            }
+        )
+        self.assertTrue(move.l10n_py_sifende_recuperable)
+        self.route_taxpayer()
+        self.fake.add("GET", f"/status/{cdc}$", self.status_response("APROBADO", cdc))
+        move.action_retry_edi()
+        self.assertEqual(move.l10n_py_cdc, cdc)
+        self.assertEqual(move.l10n_py_edi_status, "accepted")
+        self.assertFalse(move.l10n_py_sifende_recuperable)
+        self.assertEqual(move.l10n_py_sifende_intento, 1)
+        with self.assertRaisesRegex(UserError, "ya tiene CDC"):
+            move.action_send_edi()
+        self.assertFalse(self.fake.calls_to("POST", "/documento-electronico$"))
+
     def failed_move(self):
         move = self.sent_move()
         self.route_status(self.status_response("ERROR"))

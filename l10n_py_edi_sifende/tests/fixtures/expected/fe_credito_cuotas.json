@@ -8,6 +8,7 @@
   "numeroTimbrado": 24681357,
   "codigoSeguridad": "123456789",
   "monedaOperacion": "PYG",
+  "redondeo": 0,
   "receptor": {
     "tipoContribuyente": "CONTRIBUYENTE",
     "tipoOperacion": "B2B",

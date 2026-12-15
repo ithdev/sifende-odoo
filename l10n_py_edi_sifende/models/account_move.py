@@ -5,13 +5,18 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta
 
+from lxml import etree
+
 from odoo import SUPERUSER_ID, api, fields, models
 from odoo.exceptions import UserError
+
+from odoo.addons.l10n_py_edi_base.services.cdc_generator import CDCGenerator
 
 from ..services.client import (
     SEND_CONFIRMED,
     SEND_DEFINITIVE,
     SEND_NOT_SENT,
+    SEND_TERMINAL,
     SEND_UNCERTAIN,
     SifendeTransportError,
 )
@@ -32,6 +37,7 @@ CRON_TIME_BUDGET = 45
 CANCEL_WATCH_DAYS = 10
 CANCEL_RECHECK_HOURS = 1
 FAILED_RECHECK_HOURS = 1
+VOID_PENDING = ("PROGRAMADA", "EN_PROCESO", "SIN_CONFIRMAR")
 PAYMENT_CHEQUE = "2"
 PAYMENT_CARDS = ("3", "4")
 CHEQUE_NUMBER_MAX = 8
@@ -95,6 +101,8 @@ class AccountMove(models.Model):
         copy=False,
         readonly=True,
     )
+    l10n_py_sifende_conciliar = fields.Boolean(copy=False, readonly=True)
+    l10n_py_sifende_inutilizacion = fields.Char(copy=False, readonly=True)
     l10n_py_sifende_reintento_misma_clave = fields.Boolean(copy=False)
     # solicitud (JSON, con el orden de las claves) de un envío de resultado incierto:
     # el reintento con la misma clave de idempotencia la reenvía sin reconstruirla.
@@ -107,8 +115,10 @@ class AccountMove(models.Model):
     l10n_py_sifende_envio_fallido = fields.Boolean(copy=False)
     l10n_py_sifende_numero_ocupado = fields.Boolean(copy=False, readonly=True)
     l10n_py_sifende_cdc_existente = fields.Char(copy=False, readonly=True)
+    l10n_py_sifende_recuperable = fields.Boolean(compute="_compute_sifende_recuperable")
     l10n_py_sifende_archivos_pendientes = fields.Boolean(copy=False)
     l10n_py_sifende_ultima_consulta = fields.Datetime(copy=False, readonly=True)
+    l10n_py_sifende_event_terminal = fields.Boolean(copy=False, readonly=True)
     l10n_py_sifende_event_key = fields.Char(copy=False, readonly=True)
     # solicitud (JSON) ligada a la clave del evento: ver services/event_key.py
     l10n_py_sifende_event_request = fields.Text(copy=False, readonly=True)
@@ -343,7 +353,10 @@ class AccountMove(models.Model):
         self.ensure_one()
         return bool(
             self.l10n_py_edi_status == "error"
-            and self.l10n_py_sifende_reintento_misma_clave
+            and (
+                self.l10n_py_sifende_reintento_misma_clave
+                or self.l10n_py_sifende_conciliar
+            )
             and self._l10n_py_sifende_connector()
         )
 
@@ -357,6 +370,7 @@ class AccountMove(models.Model):
         return (
             self.l10n_py_edi_status in ("error", "rejected")
             and not self.l10n_py_sifende_reintento_misma_clave
+            and not self.l10n_py_sifende_conciliar
         )
 
     def _l10n_py_sifende_renew_attempt(self):
@@ -390,6 +404,7 @@ class AccountMove(models.Model):
         "l10n_py_cdc",
         "l10n_py_edi_status",
         "l10n_py_sifende_reintento_misma_clave",
+        "l10n_py_sifende_conciliar",
     )
     def _compute_l10n_py_sifende_frozen(self):
         for move in self:
@@ -427,7 +442,11 @@ class AccountMove(models.Model):
             and self._l10n_py_sifende_connector()
         )
 
-    @api.depends("l10n_py_edi_status", "l10n_py_sifende_reintento_misma_clave")
+    @api.depends(
+        "l10n_py_edi_status",
+        "l10n_py_sifende_reintento_misma_clave",
+        "l10n_py_sifende_conciliar",
+    )
     def _compute_show_reset_to_draft_button(self):
         res = super()._compute_show_reset_to_draft_button()
         for move in self:
@@ -535,7 +554,7 @@ class AccountMove(models.Model):
         return extra
 
     def _l10n_py_sifende_operation_total(self):
-        # sin la línea de redondeo de efectivo: es lo que Sifende redondea
+        # Total de los ítems antes del ajuste de efectivo declarado a Sifende.
         self.ensure_one()
         return self.currency_id.round(
             sum(
@@ -842,7 +861,24 @@ class AccountMove(models.Model):
             raise UserError(self._l10n_py_sifende_failed_steps())
         # antes de tocar el estado: si ya hay un intento incierto abierto, un fallo
         # previo al POST (acceso, ambiente, API key, URL) no lo cierra
+        if self.l10n_py_edi_status == "rejected" and self.l10n_py_cdc:
+            raise UserError(
+                self._l10n_py_sifende_rejection_steps(
+                    self.l10n_py_sifende_inutilizacion
+                )
+            )
+        if self.l10n_py_cdc and self.l10n_py_edi_status in (
+            "processing",
+            "accepted",
+            "cancelled",
+        ):
+            raise UserError(self.env._("Este documento ya tiene CDC en Sifende."))
+        if self.l10n_py_sifende_recuperable:
+            # Conflicto registrado por una versión anterior, sin cuerpo guardado.
+            return self._sifende_reconcile(connector, None)
         attempt = self._sifende_attempt()
+        if self.l10n_py_sifende_conciliar:
+            return self._sifende_reconcile(connector, attempt["request"])
         if attempt["request"]:
             # la misma clave exige la misma solicitud: contacto, producto y unidad
             # de medida pueden haber cambiado desde el intento original
@@ -871,6 +907,11 @@ class AccountMove(models.Model):
             )
         if response.get("success"):
             outcome = SEND_CONFIRMED
+        elif response.get("terminal") or (
+            response.get("number_conflict")
+            and self._sifende_matching_conflict(response.get("existing_cdc"))
+        ):
+            outcome = SEND_TERMINAL
         elif response.get("transient"):
             outcome = SEND_UNCERTAIN
         else:
@@ -889,6 +930,16 @@ class AccountMove(models.Model):
         if outcome == SEND_CONFIRMED:
             self._l10n_py_sifende_set_attempt(False)
             return self._process_edi_response(response)
+        if outcome == SEND_TERMINAL:
+            request = response["request"]
+            self._l10n_py_sifende_set_attempt(False, request, reconcile=True)
+            self.write(
+                {
+                    "l10n_py_edi_status": "error",
+                    "l10n_py_sifende_cdc_existente": response.get("existing_cdc"),
+                }
+            )
+            return self._sifende_reconcile(self._l10n_py_sifende_connector(), request)
         if outcome == SEND_NOT_SENT:
             keep, request = attempt["state"] == "open", attempt["request"]
         else:
@@ -905,22 +956,134 @@ class AccountMove(models.Model):
         if response.get("number_conflict"):
             self._l10n_py_sifende_register_number_conflict(response.get("existing_cdc"))
 
-    def _l10n_py_sifende_set_attempt(self, pending, request=None):
-        """Abrir o cerrar el intento de resultado incierto.
-
-        Único lugar que escribe el reintento con la misma clave y la solicitud
-        guardada, para que valga siempre: sin reintento pendiente no hay solicitud.
-        """
+    def _l10n_py_sifende_set_attempt(self, pending, request=None, *, reconcile=False):
+        """Conservar el cuerpo original para repetir el POST o solo consultar."""
         self.ensure_one()
         values = {
+            "l10n_py_sifende_conciliar": reconcile,
             "l10n_py_sifende_reintento_misma_clave": bool(pending),
             "l10n_py_sifende_request": (
-                json.dumps(request) if pending and request else False
+                json.dumps(request) if (pending or reconcile) and request else False
             ),
         }
         record = self.sudo()
         if any(record[name] != value for name, value in values.items()):
             record.write(values)
+
+    @api.depends(
+        "l10n_py_sifende_numero_ocupado",
+        "l10n_py_sifende_cdc_existente",
+        "l10n_py_security_code",
+        "l10n_py_invoice_number",
+        "company_id.l10n_py_ruc",
+    )
+    def _compute_sifende_recuperable(self):
+        for move in self:
+            move.l10n_py_sifende_recuperable = (
+                move.l10n_py_sifende_numero_ocupado
+                and move._sifende_matching_conflict(move.l10n_py_sifende_cdc_existente)
+            )
+
+    def _sifende_matching_conflict(self, cdc):
+        return self._l10n_py_sifende_is_same_document(cdc) and cdc[2:10] == (
+            self.company_id.l10n_py_ruc or ""
+        ).zfill(8)
+
+    def _sifende_reconcile(self, connector, request):
+        """Una clave terminal no se reenvía ni se reemplaza, incluso ante un 404."""
+        self.ensure_one()
+        self.check_access("write")
+        try:
+            state = self._sifende_confirm_attempt(connector, request)
+        except (StatusUnavailable, UserError) as exc:
+            self.l10n_py_edi_message = self.env._(
+                "Resultado de emisión sin confirmar. «Reintentar» solo consultará "
+                "Sifende, sin volver a emitir. Verifique el documento en el panel "
+                "de Sifende. %(reason)s",
+                reason=str(exc),
+            )
+            return
+        self._l10n_py_sifende_set_attempt(False)
+        self._process_edi_response({"result": {"cdc": state.cdc}})
+        self.write(
+            {
+                "l10n_py_sifende_numero_ocupado": False,
+                "l10n_py_sifende_cdc_existente": False,
+                "l10n_py_sifende_archivos_pendientes": state.approved,
+            }
+        )
+        self._l10n_py_sifende_apply_state(
+            state.estado, state.message, state.inutilizacion
+        )
+
+    def _sifende_confirm_attempt(self, connector, request):
+        # La respuesta de clave expirada no incluye CDC. El candidato se calcula
+        # con el cuerpo enviado; solo el GET fiscal confirma que existe.
+        taxpayer = connector._sifende_taxpayer()
+        company = self.company_id
+        kind = {"PERSONA_FISICA": 1, "PERSONA_JURIDICA": 2}.get(
+            taxpayer.get("tipoContribuyente")
+        )
+        environment = (
+            "PROD"
+            if connector.environment == "prod"
+            else ("SANDBOX" if connector._sifende_is_sandbox() else "DEV")
+        )
+        if (
+            not kind
+            or taxpayer.get("ruc") != company.l10n_py_ruc
+            or taxpayer.get("digitoVerificador") != company.l10n_py_dv
+            or taxpayer.get("ambiente") != environment
+        ):
+            raise StatusUnavailable(
+                self.env._("No se pudo verificar el emisor y el ambiente.")
+            )
+        code = int(self.l10n_latam_document_type_id.code)
+        if request is None:
+            authorization = self.l10n_py_authorization_id
+            number = self.l10n_py_invoice_number
+            establishment = authorization.establishment
+            point = authorization.expedition_point
+            emission_date = self.invoice_date
+            emission_type = self.l10n_py_emission_type
+            security_code = self.l10n_py_security_code
+        else:
+            number = request["numeroDocumento"]
+            establishment = request["numeroEstablecimiento"]
+            point = request["puntoExpedicion"]
+            emission_date = request["fechaEmision"]
+            emission_type = {"NORMAL": 1, "CONTINGENCIA": 2}[request["tipoEmision"]]
+            security_code = request["codigoSeguridad"]
+        cdc = CDCGenerator.generate(
+            doc_type=code,
+            ruc=company.l10n_py_ruc,
+            dv=company.l10n_py_dv,
+            establishment=establishment,
+            expedition_point=point,
+            sequence=number,
+            taxpayer_type=kind,
+            emission_date=emission_date,
+            emission_type=emission_type,
+            security_code=security_code,
+        )
+        if (
+            self.l10n_py_sifende_cdc_existente
+            and self.l10n_py_sifende_cdc_existente != cdc
+        ):
+            raise StatusUnavailable(
+                self.env._("El CDC informado no corresponde al envío.")
+            )
+        state = connector._sifende_read_status(cdc)
+        if (
+            state.raw.get("cdc") != cdc
+            or state.raw.get("ambiente") != environment
+            or state.raw.get("numeroDocumento") != number
+            or state.raw.get("itiDe") != code
+        ):
+            raise StatusUnavailable(
+                self.env._("El estado consultado no corresponde al envío.")
+            )
+        return state
 
     def _l10n_py_sifende_is_same_document(self, cdc):
         self.ensure_one()
@@ -1040,10 +1203,24 @@ class AccountMove(models.Model):
         """
         self.ensure_one()
         self._l10n_py_sifende_check_posted()
-        if self.l10n_py_sifende_numero_ocupado:
+        if self.l10n_py_sifende_numero_ocupado and not self.l10n_py_sifende_recuperable:
             raise UserError(self._l10n_py_sifende_number_steps())
         if self.l10n_py_edi_status == "rejected" and self.l10n_py_cdc:
-            raise UserError(self._l10n_py_sifende_rejection_steps())
+            void = self.l10n_py_sifende_inutilizacion
+            if void != "INUTILIZADA":
+                try:
+                    state = self._l10n_py_sifende_connector()._sifende_read_status(
+                        self.l10n_py_cdc
+                    )
+                except StatusUnavailable as exc:
+                    raise UserError(
+                        self.env._(
+                            "No se pudo comprobar la inutilización. "
+                            "Consulte el número en Sifende."
+                        )
+                    ) from exc
+                void = state.inutilizacion
+            raise UserError(self._l10n_py_sifende_rejection_steps(void))
         if self._l10n_py_sifende_is_failed():
             raise UserError(self._l10n_py_sifende_failed_steps())
         return super().action_retry_edi()
@@ -1069,12 +1246,42 @@ class AccountMove(models.Model):
             "cuando el documento vuelva a procesarse (mismo CDC)."
         )
 
-    def _l10n_py_sifende_rejection_steps(self):
-        return self.env._(
-            "SIFEN rechazó este documento y su número no se puede reenviar. "
-            "Inutilice el número desde Facturación Electrónica > Inutilización de "
-            "números, pulse Restablecer a borrador y Cancelar en este documento y "
-            "emita uno nuevo."
+    def _l10n_py_sifende_rejection_steps(self, void=None):
+        reason = self.env._(
+            "SIFEN rechazó este documento y su número no se puede reenviar."
+        )
+        if void == "INUTILIZADA":
+            step = self.env._("El número ya está inutilizado.")
+        elif void == "PROGRAMADA":
+            step = self.env._(
+                "La inutilización automática está programada. Espere su confirmación."
+            )
+        elif void == "EN_PROCESO":
+            step = self.env._(
+                "La inutilización está en proceso. Espere su confirmación."
+            )
+        elif void == "SIN_CONFIRMAR":
+            step = self.env._(
+                "La inutilización está sin confirmar. Verifique el evento en Sifende."
+            )
+        elif void == "RECHAZADA":
+            step = self.env._(
+                "SIFEN rechazó la inutilización. Revise el motivo en Sifende."
+            )
+        else:
+            step = self.env._(
+                "Inutilice el número desde Facturación Electrónica > "
+                "Inutilización de números."
+            )
+        return " ".join(
+            (
+                reason,
+                step,
+                self.env._(
+                    "Pulse Restablecer a borrador y Cancelar en este documento "
+                    "y emita uno nuevo."
+                ),
+            )
         )
 
     def _generate_kude(self):
@@ -1189,6 +1396,10 @@ class AccountMove(models.Model):
                 ("l10n_py_edi_status", "=", "accepted"),
                 ("l10n_py_sifende_archivos_pendientes", "=", True),
                 "&",
+                "|",
+                "&",
+                ("l10n_py_edi_status", "=", "rejected"),
+                ("l10n_py_sifende_inutilizacion", "in", VOID_PENDING),
                 "&",
                 ("l10n_py_edi_status", "=", "error"),
                 ("l10n_py_sifende_envio_fallido", "=", True),
@@ -1246,6 +1457,8 @@ class AccountMove(models.Model):
         self.ensure_one()
         if self._sifende_in_flight():
             return True
+        if self.l10n_py_edi_status == "rejected":
+            return self.l10n_py_sifende_inutilizacion in VOID_PENDING
         cancellable = announced in (None, "CANCELADO")
         return self.l10n_py_edi_status == "accepted" and cancellable
 
@@ -1272,7 +1485,7 @@ class AccountMove(models.Model):
             announced and message and self._sifende_same_outcome(announced, estado)
         ):
             message = state.message
-        self._l10n_py_sifende_apply_state(estado, message)
+        self._l10n_py_sifende_apply_state(estado, message, state.inutilizacion)
         return state
 
     @staticmethod
@@ -1284,18 +1497,20 @@ class AccountMove(models.Model):
     def _l10n_py_sifende_status_changes(self, response):
         # una respuesta sin estado no es una consulta normal: se registra
         state = DocumentState.from_body(self.l10n_py_cdc, response.body)
-        return state is None or bool(self._l10n_py_sifende_state_values(state.estado))
+        return state is None or bool(
+            self._l10n_py_sifende_state_values(state.estado, void=state.inutilizacion)
+        )
 
-    def _l10n_py_sifende_apply_state(self, state, message=None):
+    def _l10n_py_sifende_apply_state(self, state, message=None, void=None):
         self.ensure_one()
-        values = self._l10n_py_sifende_state_values(state, message)
+        values = self._l10n_py_sifende_state_values(state, message, void)
         if values.get("l10n_py_edi_status") in ("accepted", "rejected", "error"):
             # SIFEN respondió: el intento queda cerrado
             self._l10n_py_sifende_set_attempt(False)
         if values:
             self.write(values)
 
-    def _l10n_py_sifende_state_values(self, state, message=None):
+    def _l10n_py_sifende_state_values(self, state, message=None, void=None):
         self.ensure_one()
         status = self.l10n_py_edi_status
         failed = self._l10n_py_sifende_is_failed()
@@ -1307,13 +1522,22 @@ class AccountMove(models.Model):
                 "l10n_py_edi_message": message
                 or self.env._("Documento aprobado por SIFEN."),
             }
-        if state == "RECHAZADO" and in_flight:
+        if state == "RECHAZADO" and (
+            in_flight
+            or (
+                status == "rejected"
+                and void
+                and void != self.l10n_py_sifende_inutilizacion
+                and self.l10n_py_sifende_inutilizacion != "INUTILIZADA"
+            )
+        ):
             return {
+                "l10n_py_sifende_inutilizacion": void or False,
                 "l10n_py_edi_status": "rejected",
                 "l10n_py_edi_message": "\n\n".join(
                     (
                         message or self.env._("SIFEN rechazó el documento."),
-                        self._l10n_py_sifende_rejection_steps(),
+                        self._l10n_py_sifende_rejection_steps(void),
                     )
                 ),
                 "l10n_py_sifende_envio_fallido": False,
@@ -1366,6 +1590,16 @@ class AccountMove(models.Model):
                         "l10n_py_edi_xml_filename": f"{self.l10n_py_cdc}.xml",
                     }
                 )
+                if not self.l10n_py_qr_string:
+                    # El GET de conciliación no incluye el qrUrl del POST original.
+                    with suppress(etree.XMLSyntaxError):
+                        root = etree.fromstring(
+                            xml, etree.XMLParser(resolve_entities=False)
+                        )
+                        qr = root.findtext(".//{*}dCarQR")
+                        if qr:
+                            self.l10n_py_qr_string = qr
+                            self._l10n_py_generate_qr_image()
                 self._l10n_py_sifende_attach(
                     f"{self.l10n_py_cdc}.xml", xml, "application/xml"
                 )

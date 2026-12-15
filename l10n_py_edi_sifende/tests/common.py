@@ -433,7 +433,7 @@ class SifendeCommon(TransactionCase):
                 "cdc": cdc,
                 "estado": estado,
                 "ambiente": "DEV",
-                "iTiDe": 1,
+                "itiDe": 1,
                 "numeroDocumento": 1,
                 **extra,
             },
